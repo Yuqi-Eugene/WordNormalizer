@@ -11,7 +11,7 @@ set -euo pipefail
 #   sudo bash deploy_lightsail.sh
 #
 # 默认约定:
-# - 从当前脚本所在目录读取源码并 dotnet publish
+# - 从 GitHub 拉取源码并 dotnet publish
 # - 应用发布到 /opt/word-normalizer
 # - systemd 服务名: word-normalizer
 # - 反向代理端口: 127.0.0.1:5080
@@ -21,13 +21,14 @@ APP_USER="www-data"
 APP_GROUP="www-data"
 APP_PORT="5080"
 INSTALL_DIR="/opt/word-normalizer"
+SOURCE_DIR="/opt/word-normalizer-src"
 PROJECT_REL_PATH="WordNormalizer.Web/WordNormalizer.Web.csproj"
+REPO_URL="https://github.com/Yuqi-Eugene/WordNormalizer.git"
+BRANCH="main"
 DOMAIN=""
 EMAIL=""
 ENABLE_HTTPS="true"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORK_DIR="$SCRIPT_DIR"
 PUBLISH_DIR="/tmp/${APP_NAME}-publish"
 
 usage() {
@@ -41,7 +42,10 @@ Options:
   --no-https               禁用 certbot 自动签证
   --app-port <port>        应用监听端口 (默认: 5080)
   --install-dir <path>     安装目录 (默认: /opt/word-normalizer)
-  --project <path>         相对脚本目录的 csproj 路径
+  --source-dir <path>      源码目录 (默认: /opt/word-normalizer-src)
+  --repo-url <url>         Git 仓库地址
+  --branch <name>          Git 分支 (默认: main)
+  --project <path>         相对源码目录的 csproj 路径
   -h, --help               显示帮助
 EOF
 }
@@ -58,6 +62,12 @@ while [[ $# -gt 0 ]]; do
       APP_PORT="${2:-}"; shift 2 ;;
     --install-dir)
       INSTALL_DIR="${2:-}"; shift 2 ;;
+    --source-dir)
+      SOURCE_DIR="${2:-}"; shift 2 ;;
+    --repo-url)
+      REPO_URL="${2:-}"; shift 2 ;;
+    --branch)
+      BRANCH="${2:-}"; shift 2 ;;
     --project)
       PROJECT_REL_PATH="${2:-}"; shift 2 ;;
     -h|--help)
@@ -74,17 +84,11 @@ if [[ "$EUID" -ne 0 ]]; then
   exit 1
 fi
 
-PROJECT_PATH="${WORK_DIR}/${PROJECT_REL_PATH}"
-if [[ ! -f "$PROJECT_PATH" ]]; then
-  echo "未找到项目文件: $PROJECT_PATH" >&2
-  exit 1
-fi
-
-echo "==> [1/7] 安装系统依赖"
+echo "==> [1/8] 安装系统依赖"
 apt-get update
-apt-get install -y nginx unzip curl ca-certificates gnupg lsb-release libreoffice
+apt-get install -y nginx unzip curl ca-certificates gnupg lsb-release libreoffice git rsync
 
-echo "==> [2/7] 安装 .NET 8 SDK (如未安装)"
+echo "==> [2/8] 安装 .NET 8 SDK (如未安装)"
 if ! command -v dotnet >/dev/null 2>&1; then
   wget -q https://packages.microsoft.com/config/ubuntu/"$(lsb_release -rs)"/packages-microsoft-prod.deb -O /tmp/packages-microsoft-prod.deb
   dpkg -i /tmp/packages-microsoft-prod.deb
@@ -95,18 +99,34 @@ if ! dotnet --list-sdks 2>/dev/null | grep -q '^8\.'; then
   apt-get install -y dotnet-sdk-8.0
 fi
 
-echo "==> [3/7] 发布应用"
+echo "==> [3/8] 拉取最新源码"
+if [[ -d "${SOURCE_DIR}/.git" ]]; then
+  git -C "$SOURCE_DIR" fetch --all --prune
+  git -C "$SOURCE_DIR" checkout "$BRANCH"
+  git -C "$SOURCE_DIR" pull --ff-only origin "$BRANCH"
+else
+  rm -rf "$SOURCE_DIR"
+  git clone --branch "$BRANCH" --depth 1 "$REPO_URL" "$SOURCE_DIR"
+fi
+
+PROJECT_PATH="${SOURCE_DIR}/${PROJECT_REL_PATH}"
+if [[ ! -f "$PROJECT_PATH" ]]; then
+  echo "未找到项目文件: $PROJECT_PATH" >&2
+  exit 1
+fi
+
+echo "==> [4/8] 发布应用"
 rm -rf "$PUBLISH_DIR"
 mkdir -p "$PUBLISH_DIR"
 dotnet publish "$PROJECT_PATH" -c Release -o "$PUBLISH_DIR"
 
-echo "==> [4/7] 同步到安装目录: $INSTALL_DIR"
+echo "==> [5/8] 同步到安装目录: $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
 rsync -a --delete "$PUBLISH_DIR"/ "$INSTALL_DIR"/
 chown -R "$APP_USER":"$APP_GROUP" "$INSTALL_DIR"
 
 SERVICE_FILE="/etc/systemd/system/${APP_NAME}.service"
-echo "==> [5/7] 配置 systemd: $SERVICE_FILE"
+echo "==> [6/8] 配置 systemd: $SERVICE_FILE"
 cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=WordNormalizer Web
@@ -131,7 +151,7 @@ systemctl enable --now "${APP_NAME}"
 
 NGINX_SITE="/etc/nginx/sites-available/${APP_NAME}"
 SERVER_NAME="${DOMAIN:-_}"
-echo "==> [6/7] 配置 Nginx: $NGINX_SITE"
+echo "==> [7/8] 配置 Nginx: $NGINX_SITE"
 cat > "$NGINX_SITE" <<EOF
 server {
     listen 80;
@@ -154,7 +174,7 @@ rm -f /etc/nginx/sites-enabled/default
 nginx -t
 systemctl reload nginx
 
-echo "==> [7/7] 可选 HTTPS 配置"
+echo "==> [8/8] 可选 HTTPS 配置"
 if [[ "$ENABLE_HTTPS" == "true" && -n "$DOMAIN" && -n "$EMAIL" ]]; then
   apt-get install -y certbot python3-certbot-nginx
   certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$EMAIL" --redirect

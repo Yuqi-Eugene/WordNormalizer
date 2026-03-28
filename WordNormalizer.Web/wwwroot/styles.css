@@ -91,3 +91,9 @@ pre {
 .hidden {
   display: none;
 }
+
+.about {
+  margin: 42px 0 6px;
+  text-align: center;
+  color: var(--muted);
+}
