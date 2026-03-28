@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Word Normalizer</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main class="container">
+    <h1>Word Normalizer</h1>
+    <p class="hint">上传 <code>.doc</code>/<code>.docx</code>，自动统一标点、数字、英文格式。</p>
+
+    <form id="form">
+      <label class="field">
+        <span>选择文件</span>
+        <input id="file" name="file" type="file" accept=".doc,.docx" required />
+      </label>
+
+      <label class="field row">
+        <input id="replaceEnglishPunctuation" name="replaceEnglishPunctuation" type="checkbox" checked />
+        <span>英文标点转中文（不转 <code>.</code> 和 <code>-</code>，不转 <code>&lt;&gt;</code>）</span>
+      </label>
+
+      <label class="field">
+        <span>标点字体（<code>auto</code> / 字体名 / <code>none</code>）</span>
+        <input id="punctuationFont" name="punctuationFont" type="text" value="auto" />
+      </label>
+
+      <label class="field">
+        <span>数字字体（字体名 / <code>none</code>）</span>
+        <input id="numberFont" name="numberFont" type="text" value="Times New Roman" />
+      </label>
+
+      <label class="field">
+        <span>英文字体（字体名 / <code>none</code>）</span>
+        <input id="englishFont" name="englishFont" type="text" value="Times New Roman" />
+      </label>
+
+      <button id="submit" type="submit">开始处理</button>
+    </form>
+
+    <section id="result" class="hidden">
+      <h2>处理结果</h2>
+      <p><a id="download" href="#" download>下载处理后文档</a></p>
+      <pre id="log"></pre>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
