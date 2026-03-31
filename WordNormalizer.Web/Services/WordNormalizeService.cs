@@ -12,6 +12,7 @@ public sealed class WordNormalizeService
     private const string DefaultNumberFont = "Times New Roman";
     private const string DefaultEnglishFont = "Times New Roman";
     private static readonly XNamespace W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    private static readonly XNamespace S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     private static readonly XNamespace Xml = "http://www.w3.org/XML/1998/namespace";
 
     private static readonly HashSet<char> PunctuationChars =
@@ -45,9 +46,9 @@ public sealed class WordNormalizeService
         CleanupExpiredFiles();
 
         var ext = Path.GetExtension(originalFileName).ToLowerInvariant();
-        if (ext is not ".docx" and not ".doc")
+        if (ext is not ".docx" and not ".doc" and not ".xlsx" and not ".xls")
         {
-            throw new InvalidOperationException("仅支持 .doc/.docx 文件。");
+            throw new InvalidOperationException("仅支持 .doc/.docx/.xls/.xlsx 文件。");
         }
 
         var jobId = Guid.NewGuid().ToString("N");
@@ -60,19 +61,25 @@ public sealed class WordNormalizeService
             await input.CopyToAsync(fs, ct);
         }
 
-        var sourceDocx = ext == ".doc" ? await ConvertDocToDocxAsync(sourceInput, jobDir, ct) : sourceInput;
-        var outputFileName = Path.GetFileNameWithoutExtension(originalFileName) + "_统一处理.docx";
-        var outputPath = Path.Combine(jobDir, outputFileName);
-        File.Copy(sourceDocx, outputPath, overwrite: true);
-
         var counter = new Dictionary<string, int>(StringComparer.Ordinal);
-        var quoteState = new QuoteState();
         var topFonts = new List<(string Font, int Score)>();
-        var punctFont = options.PunctuationFont;
+        string? punctFont = options.PunctuationFont;
         var punctFontSource = "关闭";
+        var englishFont = string.IsNullOrWhiteSpace(options.EnglishFont) ? DefaultEnglishFont : options.EnglishFont;
+        var numberFont = string.IsNullOrWhiteSpace(options.NumberFont) ? DefaultNumberFont : options.NumberFont;
+        string outputFileName;
+        string outputPath;
+        string contentType;
 
-        using (var zip = ZipFile.Open(outputPath, ZipArchiveMode.Update))
+        if (ext is ".doc" or ".docx")
         {
+            var sourceDocx = ext == ".doc" ? await ConvertDocToDocxAsync(sourceInput, jobDir, ct) : sourceInput;
+            outputFileName = Path.GetFileNameWithoutExtension(originalFileName) + "_统一处理.docx";
+            outputPath = Path.Combine(jobDir, outputFileName);
+            File.Copy(sourceDocx, outputPath, overwrite: true);
+            contentType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+            using var zip = ZipFile.Open(outputPath, ZipArchiveMode.Update);
             var documentXml = GetEntryText(zip, "word/document.xml");
             if (documentXml is null)
             {
@@ -102,9 +109,7 @@ public sealed class WordNormalizeService
                 }
             }
 
-            var englishFont = string.IsNullOrWhiteSpace(options.EnglishFont) ? DefaultEnglishFont : options.EnglishFont;
-            var numberFont = string.IsNullOrWhiteSpace(options.NumberFont) ? DefaultNumberFont : options.NumberFont;
-
+            var quoteState = new QuoteState();
             foreach (var entryName in GetTargetEntries(zip).ToList())
             {
                 var xml = GetEntryText(zip, entryName);
@@ -124,6 +129,29 @@ public sealed class WordNormalizeService
 
                 SetEntryText(zip, entryName, normalized);
             }
+        }
+        else
+        {
+            var sourceXlsx = ext == ".xls" ? await ConvertXlsToXlsxAsync(sourceInput, jobDir, ct) : sourceInput;
+            outputFileName = Path.GetFileNameWithoutExtension(originalFileName) + "_统一处理.xlsx";
+            outputPath = Path.Combine(jobDir, outputFileName);
+            File.Copy(sourceXlsx, outputPath, overwrite: true);
+            contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            punctFont = null;
+            punctFontSource = "Excel 模式仅改字体，不改文本内容";
+
+            using var zip = ZipFile.Open(outputPath, ZipArchiveMode.Update);
+            ApplyExcelRichTextFonts(
+                zip,
+                numberFont,
+                englishFont,
+                counter);
+
+            ApplyExcelFontStyles(
+                zip,
+                numberFont,
+                englishFont,
+                counter);
         }
 
         var logText = BuildLog(
@@ -145,6 +173,7 @@ public sealed class WordNormalizeService
             Id = jobId,
             OutputPath = outputPath,
             OutputFileName = outputFileName,
+            ContentType = contentType,
             CreatedUtc = DateTimeOffset.UtcNow
         };
 
@@ -178,6 +207,19 @@ public sealed class WordNormalizeService
         }
     }
 
+    private static IEnumerable<string> GetSpreadsheetTargetEntries(ZipArchive zip)
+    {
+        foreach (var entry in zip.Entries)
+        {
+            var name = entry.FullName.Replace('\\', '/');
+            if (name == "xl/sharedStrings.xml" ||
+                name.StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return name;
+            }
+        }
+    }
+
     private static string NormalizePart(
         string xml,
         bool replaceEnglishPunctuation,
@@ -194,6 +236,547 @@ public sealed class WordNormalizeService
         }
         return doc.ToString(SaveOptions.DisableFormatting);
     }
+
+    private static string NormalizeSpreadsheetPart(
+        string xml,
+        bool replaceEnglishPunctuation,
+        Dictionary<string, int> counter)
+    {
+        var doc = XDocument.Parse(xml, LoadOptions.PreserveWhitespace);
+        foreach (var t in doc.Descendants(S + "t"))
+        {
+            var original = t.Value;
+            if (string.IsNullOrEmpty(original))
+            {
+                continue;
+            }
+
+            var localQuoteState = new QuoteState();
+            var normalized = NormalizePlainText(original, localQuoteState, replaceEnglishPunctuation, counter);
+            if (normalized != original)
+            {
+                t.Value = normalized;
+                if (normalized.StartsWith(' ') || normalized.EndsWith(' ') || normalized.Contains('\u00A0'))
+                {
+                    t.SetAttributeValue(Xml + "space", "preserve");
+                }
+                else
+                {
+                    t.Attribute(Xml + "space")?.Remove();
+                }
+                Increment(counter, "Excel文本命中单元数");
+            }
+        }
+        return doc.ToString(SaveOptions.DisableFormatting);
+    }
+
+    private static void ApplyExcelFontStyles(
+        ZipArchive zip,
+        string? numberFont,
+        string? englishFont,
+        Dictionary<string, int> counter)
+    {
+        if (string.IsNullOrWhiteSpace(numberFont) && string.IsNullOrWhiteSpace(englishFont))
+        {
+            return;
+        }
+
+        var stylesXml = GetEntryText(zip, "xl/styles.xml");
+        if (stylesXml is null)
+        {
+            return;
+        }
+
+        var sharedStrings = LoadSharedStrings(zip);
+        var stylesDoc = XDocument.Parse(stylesXml, LoadOptions.PreserveWhitespace);
+        var styleEditor = new ExcelStyleEditor(stylesDoc);
+
+        foreach (var entryName in GetSpreadsheetTargetEntries(zip).Where(n => n.StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase)).ToList())
+        {
+            var sheetXml = GetEntryText(zip, entryName);
+            if (sheetXml is null)
+            {
+                continue;
+            }
+
+            var sheetDoc = XDocument.Parse(sheetXml, LoadOptions.PreserveWhitespace);
+            var changed = false;
+            foreach (var cell in sheetDoc.Descendants(S + "c"))
+            {
+                var targetFont = ResolveExcelCellTargetFont(cell, sharedStrings, numberFont, englishFont);
+                if (string.IsNullOrWhiteSpace(targetFont))
+                {
+                    continue;
+                }
+
+                var styleIndex = ParseStyleIndex(cell.Attribute("s")?.Value);
+                var newStyleIndex = styleEditor.GetOrCreateStyleWithFont(styleIndex, targetFont);
+                if (newStyleIndex != styleIndex)
+                {
+                    cell.SetAttributeValue("s", newStyleIndex.ToString());
+                    changed = true;
+                    Increment(counter, "Excel样式命中单元数");
+                }
+            }
+
+            if (changed)
+            {
+                SetEntryText(zip, entryName, sheetDoc.ToString(SaveOptions.DisableFormatting));
+            }
+        }
+
+        if (styleEditor.HasChanges)
+        {
+            SetEntryText(zip, "xl/styles.xml", stylesDoc.ToString(SaveOptions.DisableFormatting));
+        }
+    }
+
+    private static void ApplyExcelRichTextFonts(
+        ZipArchive zip,
+        string? numberFont,
+        string? englishFont,
+        Dictionary<string, int> counter)
+    {
+        var targetFont = englishFont ?? numberFont;
+        if (string.IsNullOrWhiteSpace(targetFont))
+        {
+            return;
+        }
+
+        var stylesXml = GetEntryText(zip, "xl/styles.xml");
+        if (stylesXml is null)
+        {
+            return;
+        }
+
+        var styleResolver = new ExcelStyleResolver(XDocument.Parse(stylesXml, LoadOptions.PreserveWhitespace));
+        var sharedStringStyles = BuildSharedStringStyleMap(zip);
+
+        var sharedXml = GetEntryText(zip, "xl/sharedStrings.xml");
+        if (sharedXml is not null)
+        {
+            var sharedDoc = XDocument.Parse(sharedXml, LoadOptions.PreserveWhitespace);
+            var changed = false;
+            var sis = sharedDoc.Descendants(S + "si").ToList();
+            for (var i = 0; i < sis.Count; i++)
+            {
+                var si = sis[i];
+                var defaultRPr = sharedStringStyles.TryGetValue(i, out var styleIndex)
+                    ? styleResolver.CreateRunPropertiesFromStyle(styleIndex)
+                    : null;
+
+                if (!si.Elements(S + "r").Any())
+                {
+                    if (ConvertPlainSharedStringToRuns(si, targetFont!, defaultRPr, counter))
+                    {
+                        Increment(counter, "Excel富文本命中单元数");
+                        changed = true;
+                    }
+                    continue;
+                }
+
+                if (ApplyFontOnExistingRuns(si, targetFont!, defaultRPr, counter))
+                {
+                    Increment(counter, "Excel富文本命中单元数");
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                SetEntryText(zip, "xl/sharedStrings.xml", sharedDoc.ToString(SaveOptions.DisableFormatting));
+            }
+        }
+
+        foreach (var entryName in GetSpreadsheetTargetEntries(zip).Where(n => n.StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase)).ToList())
+        {
+            var sheetXml = GetEntryText(zip, entryName);
+            if (sheetXml is null)
+            {
+                continue;
+            }
+
+            var sheetDoc = XDocument.Parse(sheetXml, LoadOptions.PreserveWhitespace);
+            var changed = false;
+            foreach (var cell in sheetDoc.Descendants(S + "c"))
+            {
+                var t = cell.Attribute("t")?.Value;
+                if (!string.Equals(t, "inlineStr", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var isNode = cell.Element(S + "is");
+                if (isNode is null)
+                {
+                    continue;
+                }
+                var styleIndex = ParseStyleIndex(cell.Attribute("s")?.Value);
+                var defaultRPr = styleResolver.CreateRunPropertiesFromStyle(styleIndex);
+
+                if (!isNode.Elements(S + "r").Any())
+                {
+                    if (ConvertPlainSharedStringToRuns(isNode, targetFont!, defaultRPr, counter))
+                    {
+                        Increment(counter, "Excel富文本命中单元数");
+                        changed = true;
+                    }
+                    continue;
+                }
+
+                if (!ApplyFontOnExistingRuns(isNode, targetFont!, defaultRPr, counter))
+                {
+                    continue;
+                }
+
+                Increment(counter, "Excel富文本命中单元数");
+                changed = true;
+            }
+
+            if (changed)
+            {
+                SetEntryText(zip, entryName, sheetDoc.ToString(SaveOptions.DisableFormatting));
+            }
+        }
+    }
+
+    private static bool ApplyFontOnExistingRuns(
+        XElement container,
+        string latinFontName,
+        XElement? defaultRPr,
+        Dictionary<string, int> counter)
+    {
+        var changed = false;
+        foreach (var run in container.Elements(S + "r").ToList())
+        {
+            var text = string.Concat(run.Elements(S + "t").Select(x => x.Value));
+            if (string.IsNullOrEmpty(text))
+            {
+                continue;
+            }
+            var existingRPr = run.Element(S + "rPr");
+            if (!text.Any(NeedsLatinFont))
+            {
+                continue;
+            }
+
+            if (existingRPr is null)
+            {
+                if (defaultRPr is null)
+                {
+                    continue;
+                }
+
+                if (!text.Any(IsCjkChar))
+                {
+                    var newRPr = new XElement(defaultRPr);
+                    run.AddFirst(newRPr);
+                    SetExcelRunFont(newRPr, latinFontName);
+                    Increment(counter, "Excel英文数字字符样式命中数", text.Count(NeedsLatinFont));
+                    changed = true;
+                    continue;
+                }
+
+                var noRprSegments = SplitMixedRunSegments(text);
+                if (noRprSegments.Count <= 1)
+                {
+                    continue;
+                }
+
+                var noRprAnchor = run;
+                foreach (var seg in noRprSegments)
+                {
+                    var newRun = new XElement(S + "r");
+                    var segRpr = new XElement(defaultRPr);
+                    if (seg.UseLatinFont)
+                    {
+                        SetExcelRunFont(segRpr, latinFontName);
+                        Increment(counter, "Excel英文数字字符样式命中数", seg.Text.Count(NeedsLatinFont));
+                    }
+                    newRun.Add(segRpr);
+
+                    var t = new XElement(S + "t", seg.Text);
+                    if (seg.Text.StartsWith(' ') || seg.Text.EndsWith(' ') || seg.Text.Contains('\u00A0'))
+                    {
+                        t.SetAttributeValue(Xml + "space", "preserve");
+                    }
+                    newRun.Add(t);
+                    noRprAnchor.AddAfterSelf(newRun);
+                    noRprAnchor = newRun;
+                    Increment(counter, "Excel富文本Run重建数");
+                }
+
+                run.Remove();
+                changed = true;
+                continue;
+            }
+
+            // 纯英文/数字 run: 直接覆写字体
+            if (!text.Any(IsCjkChar))
+            {
+                SetExcelRunFont(existingRPr, latinFontName);
+                Increment(counter, "Excel英文数字字符样式命中数", text.Count(NeedsLatinFont));
+                changed = true;
+                continue;
+            }
+
+            // 混合 run: 按字符段拆分，中文保持原样，英文/数字段覆写字体
+            var segments = SplitMixedRunSegments(text);
+            if (segments.Count <= 1)
+            {
+                continue;
+            }
+
+            var baseRPr = new XElement(existingRPr);
+            var anchor = run;
+            foreach (var seg in segments)
+            {
+                var newRun = new XElement(S + "r");
+                if (true)
+                {
+                    var cloned = new XElement(baseRPr);
+                    if (seg.UseLatinFont)
+                    {
+                        SetExcelRunFont(cloned, latinFontName);
+                        Increment(counter, "Excel英文数字字符样式命中数", seg.Text.Count(NeedsLatinFont));
+                    }
+                    newRun.Add(cloned);
+                }
+
+                var t = new XElement(S + "t", seg.Text);
+                if (seg.Text.StartsWith(' ') || seg.Text.EndsWith(' ') || seg.Text.Contains('\u00A0'))
+                {
+                    t.SetAttributeValue(Xml + "space", "preserve");
+                }
+                newRun.Add(t);
+                anchor.AddAfterSelf(newRun);
+                anchor = newRun;
+                Increment(counter, "Excel富文本Run重建数");
+            }
+
+            run.Remove();
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    private static bool ConvertPlainSharedStringToRuns(
+        XElement container,
+        string latinFontName,
+        XElement? defaultRPr,
+        Dictionary<string, int> counter)
+    {
+        if (defaultRPr is null)
+        {
+            return false;
+        }
+
+        var textNodes = container.Elements(S + "t").ToList();
+        if (textNodes.Count == 0)
+        {
+            return false;
+        }
+
+        var text = string.Concat(textNodes.Select(x => x.Value));
+        if (string.IsNullOrEmpty(text) || !text.Any(NeedsLatinFont))
+        {
+            return false;
+        }
+
+        var segments = SplitMixedRunSegments(text);
+        if (segments.Count == 0)
+        {
+            return false;
+        }
+
+        textNodes.Remove();
+        foreach (var seg in segments)
+        {
+            var run = new XElement(S + "r");
+            var rPr = new XElement(defaultRPr);
+            if (seg.UseLatinFont)
+            {
+                SetExcelRunFont(rPr, latinFontName);
+                Increment(counter, "Excel英文数字字符样式命中数", seg.Text.Count(NeedsLatinFont));
+            }
+
+            run.Add(rPr);
+            var t = new XElement(S + "t", seg.Text);
+            if (seg.Text.StartsWith(' ') || seg.Text.EndsWith(' ') || seg.Text.Contains('\u00A0'))
+            {
+                t.SetAttributeValue(Xml + "space", "preserve");
+            }
+
+            run.Add(t);
+            container.Add(run);
+            Increment(counter, "Excel富文本Run重建数");
+        }
+
+        return true;
+    }
+
+    private static Dictionary<int, int> BuildSharedStringStyleMap(ZipArchive zip)
+    {
+        var result = new Dictionary<int, int>();
+        foreach (var entryName in GetSpreadsheetTargetEntries(zip).Where(n => n.StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase)).ToList())
+        {
+            var sheetXml = GetEntryText(zip, entryName);
+            if (sheetXml is null)
+            {
+                continue;
+            }
+
+            var sheetDoc = XDocument.Parse(sheetXml, LoadOptions.PreserveWhitespace);
+            foreach (var cell in sheetDoc.Descendants(S + "c"))
+            {
+                if (!string.Equals(cell.Attribute("t")?.Value, "s", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!int.TryParse(cell.Element(S + "v")?.Value, out var sharedIndex) || sharedIndex < 0)
+                {
+                    continue;
+                }
+
+                var styleIndex = ParseStyleIndex(cell.Attribute("s")?.Value);
+                result.TryAdd(sharedIndex, styleIndex);
+            }
+        }
+
+        return result;
+    }
+
+    private static List<ExcelTextSegment> SplitMixedRunSegments(string text)
+    {
+        var result = new List<ExcelTextSegment>();
+        if (string.IsNullOrEmpty(text))
+        {
+            return result;
+        }
+
+        var sb = new StringBuilder();
+        var currentLatin = NeedsLatinFont(text[0]);
+        sb.Append(text[0]);
+
+        for (var i = 1; i < text.Length; i++)
+        {
+            var isLatin = NeedsLatinFont(text[i]);
+            if (isLatin == currentLatin)
+            {
+                sb.Append(text[i]);
+                continue;
+            }
+
+            result.Add(new ExcelTextSegment(sb.ToString(), currentLatin));
+            sb.Clear();
+            sb.Append(text[i]);
+            currentLatin = isLatin;
+        }
+
+        result.Add(new ExcelTextSegment(sb.ToString(), currentLatin));
+        return result;
+    }
+
+    private static List<string> LoadSharedStrings(ZipArchive zip)
+    {
+        var list = new List<string>();
+        var sharedXml = GetEntryText(zip, "xl/sharedStrings.xml");
+        if (sharedXml is null)
+        {
+            return list;
+        }
+
+        var doc = XDocument.Parse(sharedXml, LoadOptions.PreserveWhitespace);
+        foreach (var si in doc.Descendants(S + "si"))
+        {
+            var text = string.Concat(si.Descendants(S + "t").Select(x => x.Value));
+            list.Add(text);
+        }
+        return list;
+    }
+
+    private static int ParseStyleIndex(string? value)
+    {
+        return int.TryParse(value, out var index) && index >= 0 ? index : 0;
+    }
+
+    private static string? ResolveExcelCellTargetFont(
+        XElement cell,
+        IReadOnlyList<string> _sharedStrings,
+        string? numberFont,
+        string? _englishFont)
+    {
+        var t = cell.Attribute("t")?.Value;
+        if (string.IsNullOrWhiteSpace(t) || string.Equals(t, "n", StringComparison.OrdinalIgnoreCase))
+        {
+            var vText = cell.Element(S + "v")?.Value ?? string.Empty;
+            if (ContainsDigit(vText))
+            {
+                return numberFont;
+            }
+            return null;
+        }
+
+        if (string.Equals(t, "s", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (string.Equals(t, "inlineStr", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (string.Equals(t, "str", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return null;
+    }
+
+    private static void SetExcelRunFont(XElement rPr, string latinFontName)
+    {
+        var rFont = rPr.Element(S + "rFont");
+        if (rFont is null)
+        {
+            rFont = new XElement(S + "rFont");
+            rPr.Add(rFont);
+        }
+        rFont.SetAttributeValue("val", latinFontName);
+
+        var charset = rPr.Element(S + "charset");
+        if (charset is null)
+        {
+            charset = new XElement(S + "charset");
+            rPr.Add(charset);
+        }
+        charset.SetAttributeValue("val", "1");
+
+        var family = rPr.Element(S + "family");
+        if (family is null)
+        {
+            family = new XElement(S + "family");
+            rPr.Add(family);
+        }
+        family.SetAttributeValue("val", "2");
+
+        var scheme = rPr.Element(S + "scheme");
+        if (scheme is null)
+        {
+            scheme = new XElement(S + "scheme");
+            rPr.Add(scheme);
+        }
+        scheme.SetAttributeValue("val", "none");
+    }
+
+    private static bool NeedsLatinFont(char ch) => IsEnglishLetter(ch) || char.IsDigit(ch);
+    private static bool IsCjkChar(char ch) => ch >= '\u4e00' && ch <= '\u9fff';
+
+    private static bool ContainsEnglish(string text) => text.Any(IsEnglishLetter);
+    private static bool ContainsDigit(string text) => text.Any(char.IsDigit);
 
     private static void NormalizeParagraph(
         XElement paragraph,
@@ -212,14 +795,7 @@ public sealed class WordNormalizeService
                 continue;
             }
 
-            text = NormalizeIntraLineSpaces(text, counter);
-            text = NormalizeDash(text, counter);
-            text = NormalizeBracketForms(text, counter);
-            text = NormalizeQuotes(text, quoteState, counter);
-            if (replaceEnglishPunctuation)
-            {
-                text = ConvertEnglishPunctuation(text, counter);
-            }
+            text = NormalizePlainText(text, quoteState, replaceEnglishPunctuation, counter);
 
             var segments = SplitSegments(text);
             if (segments.Count == 1)
@@ -267,6 +843,23 @@ public sealed class WordNormalizeService
         if (removed > 0)
         {
             Increment(counter, "规则去空格字符数", removed);
+        }
+        return text;
+    }
+
+    private static string NormalizePlainText(
+        string text,
+        QuoteState quoteState,
+        bool replaceEnglishPunctuation,
+        Dictionary<string, int> counter)
+    {
+        text = NormalizeIntraLineSpaces(text, counter);
+        text = NormalizeDash(text, counter);
+        text = NormalizeBracketForms(text, counter);
+        text = NormalizeQuotes(text, quoteState, counter);
+        if (replaceEnglishPunctuation)
+        {
+            text = ConvertEnglishPunctuation(text, counter);
         }
         return text;
     }
@@ -698,7 +1291,10 @@ public sealed class WordNormalizeService
             var ordered = new[]
             {
                 "引号字符归一化次数", "规则去空格字符数", "长破折号转连字符次数",
-                "标点字符总数", "数字字符总数", "英文字符总数", "直接设置Run次数", "拆分Run次数"
+                "标点字符总数", "数字字符总数", "英文字符总数",
+                "Excel文本命中单元数", "Excel样式命中单元数",
+                "Excel富文本命中单元数", "Excel富文本Run重建数", "Excel英文数字字符样式命中数",
+                "直接设置Run次数", "拆分Run次数"
             };
             foreach (var key in ordered)
             {
@@ -783,6 +1379,40 @@ public sealed class WordNormalizeService
         return outputDocx;
     }
 
+    private static async Task<string> ConvertXlsToXlsxAsync(string inputXls, string outputDir, CancellationToken ct)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "soffice",
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+            UseShellExecute = false
+        };
+        psi.ArgumentList.Add("--headless");
+        psi.ArgumentList.Add("--convert-to");
+        psi.ArgumentList.Add("xlsx");
+        psi.ArgumentList.Add("--outdir");
+        psi.ArgumentList.Add(outputDir);
+        psi.ArgumentList.Add(inputXls);
+
+        using var process = System.Diagnostics.Process.Start(psi)
+            ?? throw new InvalidOperationException("无法启动 LibreOffice 进程。");
+        await process.WaitForExitAsync(ct);
+
+        if (process.ExitCode != 0)
+        {
+            var err = await process.StandardError.ReadToEndAsync(ct);
+            throw new InvalidOperationException($"转换 .xls 失败: {err}");
+        }
+
+        var outputXlsx = Path.Combine(outputDir, Path.GetFileNameWithoutExtension(inputXls) + ".xlsx");
+        if (!File.Exists(outputXlsx))
+        {
+            throw new InvalidOperationException("转换 .xls 后未找到输出 .xlsx。");
+        }
+        return outputXlsx;
+    }
+
     private static void Increment(Dictionary<string, int> counter, string key, int value = 1)
     {
         if (value <= 0)
@@ -852,7 +1482,7 @@ public sealed class WordNormalizeService
 
     private static TimeSpan ResolveRetention()
     {
-        const int defaultHours = 72;
+        const int defaultHours = 24;
         var raw = Environment.GetEnvironmentVariable("WORD_NORMALIZER_RETENTION_HOURS");
         if (int.TryParse(raw, out var hours) && hours >= 1 && hours <= 168)
         {
@@ -870,11 +1500,149 @@ public sealed class WordNormalizeService
     }
 
     private sealed record Segment(string Text, SegmentType Type);
+    private sealed record ExcelTextSegment(string Text, bool UseLatinFont);
 
     private sealed class QuoteState
     {
         public bool DoubleOpen { get; set; } = true;
         public bool SingleOpen { get; set; } = true;
+    }
+
+    private sealed class ExcelStyleResolver
+    {
+        private readonly List<XElement> _fonts;
+        private readonly List<XElement> _cellXfs;
+
+        public ExcelStyleResolver(XDocument stylesDoc)
+        {
+            var root = stylesDoc.Root ?? throw new InvalidOperationException("Excel 样式结构异常。");
+            _fonts = root.Element(S + "fonts")?.Elements(S + "font").ToList() ?? [];
+            _cellXfs = root.Element(S + "cellXfs")?.Elements(S + "xf").ToList() ?? [];
+        }
+
+        public XElement? CreateRunPropertiesFromStyle(int styleIndex)
+        {
+            if (_cellXfs.Count == 0 || _fonts.Count == 0)
+            {
+                return null;
+            }
+
+            var safeStyleIndex = styleIndex >= 0 && styleIndex < _cellXfs.Count ? styleIndex : 0;
+            var xf = _cellXfs[safeStyleIndex];
+            var fontIdValue = xf.Attribute("fontId")?.Value;
+            var fontId = int.TryParse(fontIdValue, out var parsedFontId) ? parsedFontId : 0;
+            if (fontId < 0 || fontId >= _fonts.Count)
+            {
+                fontId = 0;
+            }
+
+            var font = _fonts[fontId];
+            var rPr = new XElement(S + "rPr");
+            foreach (var child in font.Elements())
+            {
+                if (child.Name == S + "name")
+                {
+                    rPr.Add(new XElement(S + "rFont", child.Attributes(), child.Nodes()));
+                    continue;
+                }
+
+                rPr.Add(new XElement(child));
+            }
+
+            return rPr;
+        }
+    }
+
+    private sealed class ExcelStyleEditor
+    {
+        private readonly XElement _styleSheet;
+        private readonly XElement _fonts;
+        private readonly XElement _cellXfs;
+        private readonly Dictionary<string, int> _fontIdByName = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, int> _styleByBaseAndFont = new(StringComparer.Ordinal);
+        private int _nextFontIndex;
+        private int _nextXfIndex;
+
+        public bool HasChanges { get; private set; }
+
+        public ExcelStyleEditor(XDocument stylesDoc)
+        {
+            _styleSheet = stylesDoc.Root ?? throw new InvalidOperationException("Excel 样式结构异常。");
+            _fonts = _styleSheet.Element(S + "fonts") ?? CreateChild(_styleSheet, "fonts");
+            _cellXfs = _styleSheet.Element(S + "cellXfs") ?? CreateChild(_styleSheet, "cellXfs");
+
+            var fontList = _fonts.Elements(S + "font").ToList();
+            for (var i = 0; i < fontList.Count; i++)
+            {
+                var name = fontList[i].Element(S + "name")?.Attribute("val")?.Value;
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    _fontIdByName[name] = i;
+                }
+            }
+
+            _nextFontIndex = fontList.Count;
+            _nextXfIndex = _cellXfs.Elements(S + "xf").Count();
+        }
+
+        public int GetOrCreateStyleWithFont(int baseStyleIndex, string fontName)
+        {
+            var fontId = GetOrCreateFontId(fontName);
+            var key = $"{baseStyleIndex}:{fontId}";
+            if (_styleByBaseAndFont.TryGetValue(key, out var existingStyle))
+            {
+                return existingStyle;
+            }
+
+            var xfs = _cellXfs.Elements(S + "xf").ToList();
+            if (xfs.Count == 0)
+            {
+                xfs.Add(new XElement(S + "xf", new XAttribute("numFmtId", "0"), new XAttribute("fontId", "0"), new XAttribute("fillId", "0"), new XAttribute("borderId", "0")));
+                _cellXfs.Add(xfs[0]);
+                _nextXfIndex = 1;
+                _cellXfs.SetAttributeValue("count", "1");
+                HasChanges = true;
+            }
+
+            var safeBase = baseStyleIndex >= 0 && baseStyleIndex < xfs.Count ? baseStyleIndex : 0;
+            var newXf = new XElement(xfs[safeBase]);
+            newXf.SetAttributeValue("fontId", fontId.ToString());
+            newXf.SetAttributeValue("applyFont", "1");
+            _cellXfs.Add(newXf);
+
+            var styleId = _nextXfIndex++;
+            _cellXfs.SetAttributeValue("count", _nextXfIndex.ToString());
+            _styleByBaseAndFont[key] = styleId;
+            HasChanges = true;
+            return styleId;
+        }
+
+        private int GetOrCreateFontId(string fontName)
+        {
+            if (_fontIdByName.TryGetValue(fontName, out var id))
+            {
+                return id;
+            }
+
+            var font = new XElement(S + "font",
+                new XElement(S + "name", new XAttribute("val", fontName)),
+                new XElement(S + "family", new XAttribute("val", "2")),
+                new XElement(S + "scheme", new XAttribute("val", "minor")));
+
+            _fonts.Add(font);
+            id = _nextFontIndex++;
+            _fonts.SetAttributeValue("count", _nextFontIndex.ToString());
+            _fontIdByName[fontName] = id;
+            HasChanges = true;
+            return id;
+        }
+
+        private static XElement CreateChild(XElement parent, string localName)
+        {
+            var child = new XElement(S + localName, new XAttribute("count", "0"));
+            parent.Add(child);
+            return child;
+        }
     }
 }
 
@@ -899,5 +1667,6 @@ public sealed class NormalizeResultFile
     public required string Id { get; init; }
     public required string OutputPath { get; init; }
     public required string OutputFileName { get; init; }
+    public required string ContentType { get; init; }
     public required DateTimeOffset CreatedUtc { get; init; }
 }

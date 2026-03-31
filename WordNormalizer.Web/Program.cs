@@ -50,7 +50,7 @@ app.MapPost("/api/normalize", async (HttpRequest request, WordNormalizeService s
     var file = form.Files["file"];
     if (file is null || file.Length == 0)
     {
-        return Results.BadRequest(new { error = "请上传 .doc 或 .docx 文件。" });
+        return Results.BadRequest(new { error = "请上传 .doc/.docx/.xls/.xlsx 文件。" });
     }
 
     var options = new NormalizeOptions
@@ -96,7 +96,7 @@ app.MapGet("/api/files/{id}", (string id, WordNormalizeService service) =>
 
     return Results.File(
         file.OutputPath,
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        file.ContentType,
         file.OutputFileName);
 });
 
