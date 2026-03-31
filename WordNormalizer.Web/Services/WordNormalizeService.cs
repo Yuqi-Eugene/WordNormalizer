@@ -704,9 +704,9 @@ public sealed class WordNormalizeService
 
     private static string? ResolveExcelCellTargetFont(
         XElement cell,
-        IReadOnlyList<string> _sharedStrings,
+        IReadOnlyList<string> sharedStrings,
         string? numberFont,
-        string? _englishFont)
+        string? englishFont)
     {
         var t = cell.Attribute("t")?.Value;
         if (string.IsNullOrWhiteSpace(t) || string.Equals(t, "n", StringComparison.OrdinalIgnoreCase))
@@ -721,17 +721,47 @@ public sealed class WordNormalizeService
 
         if (string.Equals(t, "s", StringComparison.OrdinalIgnoreCase))
         {
-            return null;
+            if (!int.TryParse(cell.Element(S + "v")?.Value, out var sharedIndex) || sharedIndex < 0 || sharedIndex >= sharedStrings.Count)
+            {
+                return null;
+            }
+
+            return ResolvePlainExcelTextTargetFont(sharedStrings[sharedIndex], numberFont, englishFont);
         }
 
         if (string.Equals(t, "inlineStr", StringComparison.OrdinalIgnoreCase))
         {
-            return null;
+            var text = string.Concat(cell.Descendants(S + "t").Select(x => x.Value));
+            return ResolvePlainExcelTextTargetFont(text, numberFont, englishFont);
         }
 
         if (string.Equals(t, "str", StringComparison.OrdinalIgnoreCase))
         {
+            var text = cell.Element(S + "v")?.Value ?? string.Empty;
+            return ResolvePlainExcelTextTargetFont(text, numberFont, englishFont);
+        }
+
+        return null;
+    }
+
+    private static string? ResolvePlainExcelTextTargetFont(
+        string text,
+        string? numberFont,
+        string? englishFont)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
             return null;
+        }
+
+        if (text.All(char.IsDigit))
+        {
+            return numberFont;
+        }
+
+        if (text.All(IsEnglishLetter))
+        {
+            return englishFont;
         }
 
         return null;

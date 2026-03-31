@@ -30,6 +30,7 @@ EMAIL=""
 ENABLE_HTTPS="true"
 
 PUBLISH_DIR="/tmp/${APP_NAME}-publish"
+DLL_PATH="${INSTALL_DIR}/WordNormalizer.Web.dll"
 
 usage() {
   cat <<EOF
@@ -115,6 +116,9 @@ if [[ ! -f "$PROJECT_PATH" ]]; then
   exit 1
 fi
 
+SOURCE_COMMIT="$(git -C "$SOURCE_DIR" rev-parse --short HEAD)"
+SOURCE_SUBJECT="$(git -C "$SOURCE_DIR" log -1 --pretty=%s)"
+
 echo "==> [4/8] 发布应用"
 rm -rf "$PUBLISH_DIR"
 mkdir -p "$PUBLISH_DIR"
@@ -148,6 +152,7 @@ EOF
 
 systemctl daemon-reload
 systemctl enable --now "${APP_NAME}"
+systemctl restart "${APP_NAME}"
 
 NGINX_SITE="/etc/nginx/sites-available/${APP_NAME}"
 SERVER_NAME="${DOMAIN:-_}"
@@ -187,9 +192,16 @@ else
   fi
 fi
 
+SERVICE_PID="$(systemctl show -p MainPID --value "${APP_NAME}")"
+DLL_MTIME="$(stat -c '%y' "$DLL_PATH")"
+
 echo
 echo "部署完成。"
 echo "- 服务状态: systemctl status ${APP_NAME}"
+echo "- 当前源码提交: ${SOURCE_COMMIT} ${SOURCE_SUBJECT}"
+echo "- 当前运行 PID: ${SERVICE_PID}"
+echo "- 发布文件: ${DLL_PATH}"
+echo "- 发布文件时间: ${DLL_MTIME}"
 echo "- 健康检查: curl -sS http://127.0.0.1:${APP_PORT}/api/health"
 if [[ -n "$DOMAIN" ]]; then
   echo "- 访问地址: http://${DOMAIN}"
