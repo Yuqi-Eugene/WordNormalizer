@@ -1,8 +1,20 @@
 using WordNormalizer.Web.Services;
 using Microsoft.Extensions.Primitives;
 using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.AspNetCore.Http.Features;
+
+const long MaxUploadBytes = 256L * 1024L * 1024L;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.Configure<FormOptions>(options =>
+{
+    options.MultipartBodyLengthLimit = MaxUploadBytes;
+    options.MultipartHeadersLengthLimit = 64 * 1024;
+});
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.Limits.MaxRequestBodySize = MaxUploadBytes;
+});
 builder.Services.AddSingleton<WordNormalizeService>();
 builder.Services.AddHostedService<CleanupHostedService>();
 
@@ -59,6 +71,7 @@ app.MapPost("/api/normalize", async (HttpRequest request, WordNormalizeService s
         PunctuationFont = EmptyToNull(form["punctuationFont"]) ?? "auto",
         NumberFont = EmptyToNull(form["numberFont"]) ?? "Times New Roman",
         EnglishFont = EmptyToNull(form["englishFont"]) ?? "Times New Roman",
+        OfficialDocumentFormat = ParseBool(form["officialDocumentFormat"], defaultValue: false),
     };
 
     if (options.PunctuationFont.Equals("none", StringComparison.OrdinalIgnoreCase))

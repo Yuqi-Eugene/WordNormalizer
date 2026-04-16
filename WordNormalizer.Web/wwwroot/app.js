@@ -16,6 +16,7 @@ form.addEventListener("submit", async (e) => {
   const formData = new FormData();
   formData.append("file", fileInput.files[0]);
   formData.append("replaceEnglishPunctuation", String(document.getElementById("replaceEnglishPunctuation").checked));
+  formData.append("officialDocumentFormat", String(document.getElementById("officialDocumentFormat").checked));
   formData.append("punctuationFont", document.getElementById("punctuationFont").value || "auto");
   formData.append("numberFont", document.getElementById("numberFont").value || "Times New Roman");
   formData.append("englishFont", document.getElementById("englishFont").value || "Times New Roman");

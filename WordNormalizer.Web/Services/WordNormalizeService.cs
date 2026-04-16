@@ -11,6 +11,11 @@ public sealed class WordNormalizeService
     private const string AutoFallbackFont = "仿宋";
     private const string DefaultNumberFont = "Times New Roman";
     private const string DefaultEnglishFont = "Times New Roman";
+    private const string GovTitleFont = "方正小标宋简体";
+    private const string GovBodyFont = "方正仿宋_GBK";
+    private const string GovLevel1Font = "黑体";
+    private const string GovLevel2Font = "楷体";
+    private const string GovLatinFont = "Times New Roman";
     private static readonly XNamespace W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     private static readonly XNamespace S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     private static readonly XNamespace Xml = "http://www.w3.org/XML/1998/namespace";
@@ -26,6 +31,7 @@ public sealed class WordNormalizeService
     private static readonly HashSet<char> SingleQuoteLike = ['\'', '＇', '‘', '’', '‚', '‛'];
     private static readonly Regex RemoveSpaceZhToEnOrNum = new(@"([\u4e00-\u9fff])([ \t\u00A0]+)([A-Za-z0-9])", RegexOptions.Compiled);
     private static readonly Regex RemoveSpaceZhOrEnToZh = new(@"([\u4e00-\u9fffA-Za-z])([ \t\u00A0]+)([\u4e00-\u9fff])", RegexOptions.Compiled);
+    private static readonly Regex GovDateRegex = new(@"^\d{4}年\d{1,2}月\d{1,2}日$", RegexOptions.Compiled);
 
     private readonly ConcurrentDictionary<string, NormalizeResultFile> _files = new();
     private readonly string _workRoot = Path.Combine(Path.GetTempPath(), "word-normalizer");
@@ -129,6 +135,16 @@ public sealed class WordNormalizeService
 
                 SetEntryText(zip, entryName, normalized);
             }
+
+            if (options.OfficialDocumentFormat)
+            {
+                var formattedXml = GetEntryText(zip, "word/document.xml");
+                if (formattedXml is not null)
+                {
+                    var govFormatted = ApplyOfficialDocumentFormat(formattedXml, counter);
+                    SetEntryText(zip, "word/document.xml", govFormatted);
+                }
+            }
         }
         else
         {
@@ -158,6 +174,7 @@ public sealed class WordNormalizeService
             originalFileName,
             outputFileName,
             options.ReplaceEnglishPunctuation,
+            options.OfficialDocumentFormat,
             punctFont,
             punctFontSource,
             options.NumberFont,
@@ -234,6 +251,67 @@ public sealed class WordNormalizeService
         {
             NormalizeParagraph(p, quoteState, replaceEnglishPunctuation, punctFont, numberFont, englishFont, counter);
         }
+        return doc.ToString(SaveOptions.DisableFormatting);
+    }
+
+    private static string ApplyOfficialDocumentFormat(string xml, Dictionary<string, int> counter)
+    {
+        var doc = XDocument.Parse(xml, LoadOptions.PreserveWhitespace);
+        var body = doc.Root?.Element(W + "body");
+        if (body is null)
+        {
+            return xml;
+        }
+
+        ApplyOfficialSectionLayout(body, counter);
+
+        var paragraphs = body.Elements(W + "p").ToList();
+        var nonEmpty = paragraphs
+            .Select((p, index) => new OfficialParagraph(p, index, GetParagraphText(p).Trim()))
+            .Where(x => !string.IsNullOrWhiteSpace(x.Text))
+            .ToList();
+
+        if (nonEmpty.Count == 0)
+        {
+            return doc.ToString(SaveOptions.DisableFormatting);
+        }
+
+        var title = nonEmpty[0];
+        FormatGovernmentTitleParagraph(title.Element, counter);
+
+        var dateIndex = FindDateParagraphIndex(nonEmpty);
+        var signIndex = FindSignatureParagraphIndex(nonEmpty, dateIndex);
+
+        for (var i = 1; i < nonEmpty.Count; i++)
+        {
+            var item = nonEmpty[i];
+            if (dateIndex == i)
+            {
+                FormatGovernmentDateParagraph(item.Element, counter);
+                continue;
+            }
+
+            if (signIndex == i)
+            {
+                FormatGovernmentSignatureParagraph(item.Element, counter);
+                continue;
+            }
+
+            if (LooksLikeRecipientParagraph(item.Text))
+            {
+                FormatGovernmentRecipientParagraph(item.Element, counter);
+                continue;
+            }
+
+            if (LooksLikeAttachmentParagraph(item.Text))
+            {
+                FormatGovernmentAttachmentParagraph(item.Element, counter);
+                continue;
+            }
+
+            FormatGovernmentBodyParagraph(item.Element, item.Text, counter);
+        }
+
         return doc.ToString(SaveOptions.DisableFormatting);
     }
 
@@ -808,6 +886,370 @@ public sealed class WordNormalizeService
     private static bool ContainsEnglish(string text) => text.Any(IsEnglishLetter);
     private static bool ContainsDigit(string text) => text.Any(char.IsDigit);
 
+    private static void ApplyOfficialSectionLayout(XElement body, Dictionary<string, int> counter)
+    {
+        var sectPr = body.Element(W + "sectPr");
+        if (sectPr is null)
+        {
+            sectPr = new XElement(W + "sectPr");
+            body.Add(sectPr);
+        }
+
+        var pgSz = sectPr.Element(W + "pgSz");
+        if (pgSz is null)
+        {
+            pgSz = new XElement(W + "pgSz");
+            sectPr.Add(pgSz);
+        }
+        pgSz.SetAttributeValue(W + "w", "11907");
+        pgSz.SetAttributeValue(W + "h", "16839");
+
+        var pgMar = sectPr.Element(W + "pgMar");
+        if (pgMar is null)
+        {
+            pgMar = new XElement(W + "pgMar");
+            sectPr.Add(pgMar);
+        }
+        pgMar.SetAttributeValue(W + "top", "2098");
+        pgMar.SetAttributeValue(W + "bottom", "1985");
+        pgMar.SetAttributeValue(W + "left", "1587");
+        pgMar.SetAttributeValue(W + "right", "1474");
+        pgMar.SetAttributeValue(W + "header", pgMar.Attribute(W + "header")?.Value ?? "0");
+        pgMar.SetAttributeValue(W + "footer", pgMar.Attribute(W + "footer")?.Value ?? "0");
+        pgMar.SetAttributeValue(W + "gutter", "0");
+
+        Increment(counter, "公文版式页边距设置次数");
+    }
+
+    private static void FormatGovernmentTitleParagraph(XElement paragraph, Dictionary<string, int> counter)
+    {
+        ApplyParagraphLayout(paragraph, "center", firstLineChars: null, leftChars: null, beforeTwips: 0, afterTwips: 0, exactLineTwips: 560);
+        ApplyParagraphRunStyle(paragraph, GovTitleFont, GovLatinFont, 44, bold: false);
+        Increment(counter, "公文标题格式化段数");
+    }
+
+    private static void FormatGovernmentRecipientParagraph(XElement paragraph, Dictionary<string, int> counter)
+    {
+        ApplyParagraphLayout(paragraph, "left", firstLineChars: null, leftChars: null, beforeTwips: 0, afterTwips: 0, exactLineTwips: 560);
+        ApplyParagraphRunStyle(paragraph, GovBodyFont, GovLatinFont, 32, bold: false);
+        Increment(counter, "公文主送机关格式化段数");
+    }
+
+    private static void FormatGovernmentAttachmentParagraph(XElement paragraph, Dictionary<string, int> counter)
+    {
+        ApplyParagraphLayout(paragraph, "left", firstLineChars: 0, leftChars: 200, beforeTwips: 200, afterTwips: 0, exactLineTwips: 560);
+        ApplyParagraphRunStyle(paragraph, GovBodyFont, GovLatinFont, 32, bold: false);
+        Increment(counter, "公文附件格式化段数");
+    }
+
+    private static void FormatGovernmentSignatureParagraph(XElement paragraph, Dictionary<string, int> counter)
+    {
+        ApplyParagraphLayout(paragraph, "right", firstLineChars: null, leftChars: null, beforeTwips: 0, afterTwips: 0, exactLineTwips: 560);
+        ApplyParagraphRunStyle(paragraph, GovBodyFont, GovLatinFont, 32, bold: false);
+        Increment(counter, "公文署名格式化段数");
+    }
+
+    private static void FormatGovernmentDateParagraph(XElement paragraph, Dictionary<string, int> counter)
+    {
+        ApplyParagraphLayout(paragraph, "right", firstLineChars: null, leftChars: null, beforeTwips: 0, afterTwips: 0, exactLineTwips: 560);
+        ApplyParagraphRunStyle(paragraph, GovBodyFont, GovLatinFont, 32, bold: false);
+        Increment(counter, "公文日期格式化段数");
+    }
+
+    private static void FormatGovernmentBodyParagraph(XElement paragraph, string text, Dictionary<string, int> counter)
+    {
+        if (IsParagraphInTable(paragraph))
+        {
+            FormatGovernmentTableParagraph(paragraph, text, counter);
+            return;
+        }
+
+        var level = DetectGovLevel(text);
+        switch (level)
+        {
+            case 1:
+                ApplyParagraphLayout(paragraph, "both", firstLineChars: 0, leftChars: null, beforeTwips: 120, afterTwips: 0, exactLineTwips: 500);
+                ApplyParagraphRunStyle(paragraph, GovLevel1Font, GovLatinFont, 32, bold: false, resetDecorations: true);
+                Increment(counter, "公文一级标题格式化段数");
+                break;
+            case 2:
+                ApplyParagraphLayout(paragraph, "both", firstLineChars: 0, leftChars: null, beforeTwips: 0, afterTwips: 0, exactLineTwips: 560);
+                ApplyParagraphRunStyle(paragraph, GovLevel2Font, GovLatinFont, 32, bold: false, resetDecorations: true);
+                Increment(counter, "公文二级标题格式化段数");
+                break;
+            case 3:
+                ApplyParagraphLayout(paragraph, "both", firstLineChars: 0, leftChars: null, beforeTwips: 0, afterTwips: 0, exactLineTwips: 560);
+                ApplyParagraphRunStyle(paragraph, GovBodyFont, GovLatinFont, 32, bold: true, resetDecorations: true);
+                Increment(counter, "公文三级标题格式化段数");
+                break;
+            case 4:
+                ApplyParagraphLayout(paragraph, "both", firstLineChars: 0, leftChars: null, beforeTwips: 0, afterTwips: 0, exactLineTwips: 560);
+                ApplyParagraphRunStyle(paragraph, GovBodyFont, GovLatinFont, 32, bold: false, resetDecorations: true);
+                Increment(counter, "公文四级标题格式化段数");
+                break;
+            default:
+                ApplyParagraphLayout(paragraph, "both", firstLineChars: 200, leftChars: null, beforeTwips: 0, afterTwips: 0, exactLineTwips: 560);
+                ApplyParagraphRunStyle(paragraph, GovBodyFont, GovLatinFont, 32, bold: false);
+                Increment(counter, "公文正文格式化段数");
+                break;
+        }
+    }
+
+    private static void FormatGovernmentTableParagraph(XElement paragraph, string text, Dictionary<string, int> counter)
+    {
+        var alignment = LooksLikeTableHeader(text) ? "center" : "both";
+        ApplyParagraphLayout(paragraph, alignment, firstLineChars: 0, leftChars: null, beforeTwips: 0, afterTwips: 0, exactLineTwips: 560);
+        ApplyParagraphRunStyle(paragraph, GovBodyFont, GovLatinFont, 32, bold: false);
+        Increment(counter, "公文表格段落格式化段数");
+    }
+
+    private static void ApplyParagraphLayout(
+        XElement paragraph,
+        string alignment,
+        int? firstLineChars,
+        int? leftChars,
+        int beforeTwips,
+        int afterTwips,
+        int exactLineTwips)
+    {
+        var pPr = paragraph.Element(W + "pPr");
+        if (pPr is null)
+        {
+            pPr = new XElement(W + "pPr");
+            paragraph.AddFirst(pPr);
+        }
+
+        var jc = pPr.Element(W + "jc");
+        if (jc is null)
+        {
+            jc = new XElement(W + "jc");
+            pPr.Add(jc);
+        }
+        jc.SetAttributeValue(W + "val", alignment);
+
+        var spacing = pPr.Element(W + "spacing");
+        if (spacing is null)
+        {
+            spacing = new XElement(W + "spacing");
+            pPr.Add(spacing);
+        }
+        spacing.SetAttributeValue(W + "before", beforeTwips.ToString());
+        spacing.SetAttributeValue(W + "after", afterTwips.ToString());
+        spacing.SetAttributeValue(W + "line", exactLineTwips.ToString());
+        spacing.SetAttributeValue(W + "lineRule", "exact");
+
+        var ind = pPr.Element(W + "ind");
+        if (ind is null)
+        {
+            ind = new XElement(W + "ind");
+            pPr.Add(ind);
+        }
+
+        if (firstLineChars.HasValue)
+        {
+            ind.SetAttributeValue(W + "firstLineChars", firstLineChars.Value.ToString());
+            ind.Attribute(W + "firstLine")?.Remove();
+        }
+        else
+        {
+            ind.Attribute(W + "firstLineChars")?.Remove();
+            ind.Attribute(W + "firstLine")?.Remove();
+        }
+
+        if (leftChars.HasValue)
+        {
+            ind.SetAttributeValue(W + "leftChars", leftChars.Value.ToString());
+            ind.Attribute(W + "left")?.Remove();
+        }
+        else
+        {
+            ind.Attribute(W + "leftChars")?.Remove();
+            ind.Attribute(W + "left")?.Remove();
+        }
+
+        if (!ind.HasAttributes)
+        {
+            ind.Remove();
+        }
+    }
+
+    private static void ApplyParagraphRunStyle(
+        XElement paragraph,
+        string eastAsiaFont,
+        string latinFont,
+        int sizeHalfPoints,
+        bool bold,
+        bool resetDecorations = false)
+    {
+        foreach (var run in paragraph.Elements(W + "r"))
+        {
+            var text = GetRunText(run);
+            if (string.IsNullOrEmpty(text))
+            {
+                continue;
+            }
+
+            var rPr = run.Element(W + "rPr");
+            if (rPr is null)
+            {
+                rPr = new XElement(W + "rPr");
+                run.AddFirst(rPr);
+            }
+
+            var rFonts = rPr.Element(W + "rFonts");
+            if (rFonts is null)
+            {
+                rFonts = new XElement(W + "rFonts");
+                rPr.Add(rFonts);
+            }
+
+            rFonts.SetAttributeValue(W + "eastAsia", eastAsiaFont);
+            rFonts.SetAttributeValue(W + "ascii", latinFont);
+            rFonts.SetAttributeValue(W + "hAnsi", latinFont);
+            rFonts.SetAttributeValue(W + "cs", latinFont);
+
+            SetWordRunSize(rPr, sizeHalfPoints);
+            SetWordRunBold(rPr, bold);
+            if (resetDecorations)
+            {
+                ResetWordRunDecorations(rPr);
+            }
+        }
+    }
+
+    private static void SetWordRunSize(XElement rPr, int sizeHalfPoints)
+    {
+        var sz = rPr.Element(W + "sz");
+        if (sz is null)
+        {
+            sz = new XElement(W + "sz");
+            rPr.Add(sz);
+        }
+        sz.SetAttributeValue(W + "val", sizeHalfPoints.ToString());
+
+        var szCs = rPr.Element(W + "szCs");
+        if (szCs is null)
+        {
+            szCs = new XElement(W + "szCs");
+            rPr.Add(szCs);
+        }
+        szCs.SetAttributeValue(W + "val", sizeHalfPoints.ToString());
+    }
+
+    private static void SetWordRunBold(XElement rPr, bool bold)
+    {
+        var b = rPr.Element(W + "b");
+        if (bold)
+        {
+            if (b is null)
+            {
+                b = new XElement(W + "b");
+                rPr.Add(b);
+            }
+            b.SetAttributeValue(W + "val", "1");
+            return;
+        }
+
+        b?.Remove();
+    }
+
+    private static void ResetWordRunDecorations(XElement rPr)
+    {
+        rPr.Element(W + "i")?.Remove();
+        rPr.Element(W + "iCs")?.Remove();
+        rPr.Element(W + "u")?.Remove();
+        rPr.Element(W + "color")?.Remove();
+        rPr.Element(W + "highlight")?.Remove();
+        rPr.Element(W + "shd")?.Remove();
+        rPr.Element(W + "strike")?.Remove();
+        rPr.Element(W + "dstrike")?.Remove();
+        rPr.Element(W + "vertAlign")?.Remove();
+        rPr.Element(W + "em")?.Remove();
+        rPr.Element(W + "outline")?.Remove();
+    }
+
+    private static bool LooksLikeRecipientParagraph(string text)
+    {
+        return text.Length <= 30 && text.EndsWith('：') && CountCjk(text) >= 2;
+    }
+
+    private static bool LooksLikeAttachmentParagraph(string text)
+    {
+        return text.StartsWith("附件：", StringComparison.Ordinal)
+            || text.StartsWith("附件:", StringComparison.Ordinal);
+    }
+
+    private static bool IsParagraphInTable(XElement paragraph)
+    {
+        return paragraph.Ancestors(W + "tbl").Any();
+    }
+
+    private static bool LooksLikeTableHeader(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        var trimmed = text.Trim();
+        if (trimmed.Length <= 12 && !trimmed.Contains('，') && !trimmed.Contains('。'))
+        {
+            return true;
+        }
+
+        return trimmed is "序号" or "项目名称" or "单位" or "备注" or "时间" or "内容" or "金额";
+    }
+
+    private static int FindDateParagraphIndex(IReadOnlyList<OfficialParagraph> paragraphs)
+    {
+        for (var i = paragraphs.Count - 1; i >= 0; i--)
+        {
+            if (GovDateRegex.IsMatch(paragraphs[i].Text))
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int FindSignatureParagraphIndex(IReadOnlyList<OfficialParagraph> paragraphs, int dateIndex)
+    {
+        if (dateIndex <= 0)
+        {
+            return -1;
+        }
+
+        var candidate = paragraphs[dateIndex - 1].Text;
+        if (candidate.Length is > 0 and <= 20 && CountCjk(candidate) >= 2 && !candidate.Contains('。') && !candidate.Contains('，'))
+        {
+            return dateIndex - 1;
+        }
+
+        return -1;
+    }
+
+    private static int DetectGovLevel(string text)
+    {
+        text = text.TrimStart();
+        if (Regex.IsMatch(text, @"^[一二三四五六七八九十]+、"))
+        {
+            return 1;
+        }
+        if (Regex.IsMatch(text, @"^[(（][一二三四五六七八九十]+[)）]"))
+        {
+            return 2;
+        }
+        if (Regex.IsMatch(text, @"^\d+\.")) 
+        {
+            return 3;
+        }
+        if (Regex.IsMatch(text, @"^（\d+）"))
+        {
+            return 4;
+        }
+        return 0;
+    }
+
     private static void NormalizeParagraph(
         XElement paragraph,
         QuoteState quoteState,
@@ -1291,6 +1733,7 @@ public sealed class WordNormalizeService
         string inputName,
         string outputName,
         bool replaceEnglishPunctuation,
+        bool officialDocumentFormat,
         string? punctFont,
         string punctFontSource,
         string? numberFont,
@@ -1302,6 +1745,7 @@ public sealed class WordNormalizeService
         sb.AppendLine($"输入文件: {inputName}");
         sb.AppendLine($"输出文件: {outputName}");
         sb.AppendLine($"英文标点转中文: {(replaceEnglishPunctuation ? "开启" : "关闭")}");
+        sb.AppendLine($"基础公文格式化: {(officialDocumentFormat ? "开启" : "关闭")}");
         sb.AppendLine($"标点字体统一: {(string.IsNullOrWhiteSpace(punctFont) ? "关闭" : "开启")}");
         sb.AppendLine($"目标标点字体: {(string.IsNullOrWhiteSpace(punctFont) ? "-" : punctFont)}");
         sb.AppendLine($"标点字体来源: {punctFontSource}");
@@ -1322,6 +1766,10 @@ public sealed class WordNormalizeService
             {
                 "引号字符归一化次数", "规则去空格字符数", "长破折号转连字符次数",
                 "标点字符总数", "数字字符总数", "英文字符总数",
+                "公文版式页边距设置次数", "公文标题格式化段数", "公文主送机关格式化段数",
+                "公文正文格式化段数", "公文一级标题格式化段数", "公文二级标题格式化段数",
+                "公文三级标题格式化段数", "公文四级标题格式化段数", "公文附件格式化段数",
+                "公文署名格式化段数", "公文日期格式化段数", "公文表格段落格式化段数",
                 "Excel文本命中单元数", "Excel样式命中单元数",
                 "Excel富文本命中单元数", "Excel富文本Run重建数", "Excel英文数字字符样式命中数",
                 "直接设置Run次数", "拆分Run次数"
@@ -1529,6 +1977,7 @@ public sealed class WordNormalizeService
         Other
     }
 
+    private sealed record OfficialParagraph(XElement Element, int Index, string Text);
     private sealed record Segment(string Text, SegmentType Type);
     private sealed record ExcelTextSegment(string Text, bool UseLatinFont);
 
@@ -1679,6 +2128,7 @@ public sealed class WordNormalizeService
 public sealed class NormalizeOptions
 {
     public bool ReplaceEnglishPunctuation { get; set; } = true;
+    public bool OfficialDocumentFormat { get; set; }
     public string? PunctuationFont { get; set; } = "auto";
     public string? NumberFont { get; set; } = "Times New Roman";
     public string? EnglishFont { get; set; } = "Times New Roman";

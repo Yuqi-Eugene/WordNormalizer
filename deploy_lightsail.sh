@@ -162,7 +162,7 @@ server {
     listen 80;
     server_name ${SERVER_NAME};
 
-    client_max_body_size 80m;
+    client_max_body_size 256m;
 
     location / {
         proxy_pass         http://127.0.0.1:${APP_PORT};
