@@ -100,6 +100,15 @@ if ! dotnet --list-sdks 2>/dev/null | grep -q '^8\.'; then
   apt-get install -y dotnet-sdk-8.0
 fi
 
+echo "==> [2.1/8] 确保 .NET 8 运行时完整"
+if ! dotnet --list-runtimes 2>/dev/null | grep -q '^Microsoft.NETCore.App 8\.'; then
+  apt-get install -y dotnet-runtime-8.0
+fi
+
+if ! dotnet --list-runtimes 2>/dev/null | grep -q '^Microsoft.AspNetCore.App 8\.'; then
+  apt-get install -y aspnetcore-runtime-8.0
+fi
+
 echo "==> [3/8] 拉取最新源码"
 if [[ -d "${SOURCE_DIR}/.git" ]]; then
   git -C "$SOURCE_DIR" fetch --all --prune
